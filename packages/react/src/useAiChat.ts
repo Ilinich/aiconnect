@@ -204,11 +204,10 @@ function useResumedCalls(takenBack: number, chat: ChatState,
   const resumedRef = useRef(0);
   const { transcriptRef, runningRef } = chat;
   useEffect(() => {
-    const connection = client.state;
+    const connection = answeringState(client.state);
     const waiting = waitingCalls(transcriptRef.current);
     const runs = runningRef.current !== null && runningRef.current.controller.signal.reason !== PAGE_LEFT;
-    if (resumedRef.current === takenBack || left.current || runs || connection.status !== 'connected'
-      || waiting.length === 0) {
+    if (resumedRef.current === takenBack || left.current || runs || !connection || waiting.length === 0) {
       return;
     }
     resumedRef.current = takenBack;
