@@ -48,7 +48,12 @@ export function useCallback(callback) {
 export function useEffect(effect) {
   cells.effects.push(effect);
 }
-export const useLayoutEffect = useEffect;
+// React runs the layout effects of a render before its other effects.
+export function useLayoutEffect(effect) {
+  const at = cells.effects.layouts ?? 0;
+  cells.effects.splice(at, 0, effect);
+  cells.effects.layouts = at + 1;
+}
 export const useId = () => 'id';
 export const useMemo = (make) => make();
 export const useSyncExternalStore = (_subscribe, getSnapshot) => getSnapshot();
