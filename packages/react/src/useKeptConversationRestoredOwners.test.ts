@@ -44,7 +44,7 @@ function openTab(t: { after: (cleanup: () => void) => void }) {
 function connection() {
   const { client } = cells.context as { client: { state: ConnectionState } };
   const listeners = new Set<(state: ConnectionState) => void>();
-  Object.assign(client, { subscribe: ((listener) => {
+  Object.assign(client, { settledState: async () => client.state, subscribe: ((listener) => {
     listeners.add(listener);
     return () => listeners.delete(listener);
   }) as AiConnect['subscribe'] });
@@ -209,3 +209,49 @@ test('a page the free answers answer as it is given back leaves the conversation
   tell({ ...connected, account: 'openrouter', signInId: 'next' } as ConnectionState);
   assert.deepEqual(questionsOf(await settledChat()), ['q2', 'q3']);
 });
+
+const ENDED: ConnectionState = { status: 'noWallet', free: { left: 0, ended: 'free_used' } };
+
+for (const heard of ['before', 'after']) {
+  test(`a page given back that hears ${heard} it looks at the record that the free answers ended shows the last one`,
+    async (t) => {
+      const tab = openTab(t);
+      const { connected, tell } = freePage();
+      await (await settledChat()).send('q1');
+      await settledChat();
+      tab.leave();
+      tab.keeps('q2', { account: 'tensorpass', free: true });
+      if (heard === 'before') {
+        tell(ENDED);
+        tab.comeBack();
+      } else {
+        tab.comeBack();
+        tell(ENDED);
+      }
+      assert.deepEqual(questionsOf(await settledChat()), ['q2']);
+      tab.leave();
+      assert.deepEqual([tab.kept()!.free, questionsOf(tab.kept()!)], [true, ['q2']]);
+      tab.comeBack();
+      tell({ ...connected, account: 'tensorpass', signInId: 'next' } as ConnectionState);
+      assert.deepEqual(questionsOf(await settledChat()), ['q2'], 'a sign in goes on with it');
+    });
+}
+
+test('a page given back once the free answers ended leaves the conversation of the account the next page signed in to',
+  async (t) => {
+    const tab = openTab(t);
+    const { connected, tell } = freePage();
+    await (await settledChat()).send('q1');
+    await settledChat();
+    tell(ENDED);
+    tab.leave();
+    tab.keeps('q2', { account: 'openrouter', signInId: 'next' });
+    const kept = tab.kept();
+    tab.comeBack();
+    assert.deepEqual(questionsOf(await settledChat()), []);
+    tab.leave();
+    assert.deepEqual(tab.kept(), kept);
+    tab.comeBack();
+    tell({ ...connected, account: 'openrouter', signInId: 'next' } as ConnectionState);
+    assert.deepEqual(questionsOf(await settledChat()), ['q2']);
+  });

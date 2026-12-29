@@ -63,8 +63,16 @@ import type { ChatTurn } from './useAiChat.ts';
 // site. They forget the conversation only after the page was connected.
 const LOST = new Set<ConnectionState['status']>(['noWallet', 'disconnected']);
 
-// Who answers the page, or null when nothing does.
+// TensorPass's free answers, as they answer a page or once they ended on it.
+const FREE_ANSWERS: Answerer = { account: 'tensorpass', signInId: null, free: true };
+
+// Who the page's conversation belongs to, or null when nothing answers the page. Free answers that ended still hold
+// theirs: the last one ends them with its first bytes, before the page can keep it, and a page loaded after it shows
+// the conversation above the invitation to sign in.
 function answererOf(state: ConnectionState): Answerer | null {
+  if (state.status === 'noWallet' && state.free?.ended) {
+    return FREE_ANSWERS;
+  }
   const answering = answeringState(state);
   return answering && {
     account: answering.account ?? null, signInId: answering.signInId ?? null, free: state.status !== 'connected',
@@ -207,8 +215,11 @@ function leftBehind(kept: KeptChat, keptFor: string | null | undefined): boolean
 // who is signed in.
 function takeBack(key: string, answering: Answerer, kept: KeptChat, conversationRef: RefObject<string | null>):
   boolean | null {
-  // Only the last turn continues, so a call that waits before a question of this page is interrupted.
-  const saved = readConversation(key, undefined, kept.resumes && kept.running.latestTurns.current.length === 0);
+  // Only the last turn continues, so a call that waits before a question of this page is interrupted. Once the free
+  // answers ended, no model reads the result of a waiting call, so the call reads as interrupted too.
+  const resumes = kept.resumes && kept.running.latestTurns.current.length === 0
+    && answeringState(kept.client.state) !== null;
+  const saved = readConversation(key, undefined, resumes);
   if (!saved) {
     return false;
   }
