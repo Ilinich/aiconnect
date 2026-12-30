@@ -103,12 +103,14 @@ export interface KeptChat {
 }
 
 // What the chat shows and runs: its turns as rendered and as written last, whether an answer runs, and the answer
-// itself.
+// itself, with whether the last one failed with an error a browser's cancellation as the page goes gives
+// (chatRun.ts).
 interface KeptRun {
   turns: ChatTurn[];
   busy: boolean;
   latestTurns: RefObject<ChatTurn[]>;
   answer: RefObject<RunningAnswer | null>;
+  cancelledFailure: RefObject<boolean>;
 }
 
 // What answered the page during this visit, once it took back what it may: `free` for the free answers alone,
@@ -177,7 +179,16 @@ function putBack(saved: SavedConversation, kept: KeptChat, conversationRef: RefO
 // forgotten as the visitor disconnected is not written back as the page goes. Neither do the free answers once an
 // account connected the page: the turns it shows are that account's. Returns who it kept the conversation for, or null
 // when it kept nothing.
-function save(key: string, kept: KeptChat, answered: Answered, conversationId: string): Answerer | null {
+interface SaveCall {
+  answered: Answered;
+  conversationId: string;
+  // Whether the page is going: the answer it was streaming, and the one whose request the browser cancelled as it
+  // unloaded, are kept as stopped, so the page that shows the chat next keeps the question. A failure the page leaving
+  // does not explain is not one of them (`cancelledFailure`), and its turn stays out as on a page that stays.
+  left?: boolean;
+}
+
+function save(key: string, kept: KeptChat, { answered, conversationId, left = false }: SaveCall): Answerer | null {
   const answering = answererOf(kept.client.state);
   if (!answering || (answering.free && answered === 'linked')) {
     return null;
@@ -187,7 +198,7 @@ function save(key: string, kept: KeptChat, answered: Answered, conversationId: s
   const asKept = kept.running.answer.current?.asKept;
   const shown = asKept && turns.length > 0 ? turns.with(-1, asKept(turns.at(-1)!)) : turns;
   const conversation = keptConversation({ turns: shown, busy: asKept !== undefined, transcript: kept.transcript.current,
-    starts: kept.turnStarts.current });
+    starts: kept.turnStarts.current }, { left, cancelled: kept.running.cancelledFailure.current });
   const { account, signInId, free } = answering;
   writeConversation(key,
     { ...conversation, open, account, ...(signInId && { signInId }), ...(free && { free }), conversationId,
@@ -212,13 +223,14 @@ function leftBehind(kept: KeptChat, keptFor: string | null | undefined): boolean
 // conversation of another account, or of another sign in, is forgotten, since its questions and its tools' results
 // belong to that sign in, and so is one of another visitor of the site. The free answers leave another account's
 // instead, for its account to take back once it connects, and get null, as does a page whose site does not tell yet
-// who is signed in.
+// who is signed in. The calls of its last answer wait for the tool source only on a page that asked nothing yet. A
+// question the page already sent comes after them, and resuming them would stop its answer and write into its turn, so
+// they get the interrupted result within their own exchange.
 function takeBack(key: string, answering: Answerer, kept: KeptChat, conversationRef: RefObject<string | null>):
   boolean | null {
-  // Only the last turn continues, so a call that waits before a question of this page is interrupted. Once the free
-  // answers ended, no model reads the result of a waiting call, so the call reads as interrupted too.
-  const resumes = kept.resumes && kept.running.latestTurns.current.length === 0
-    && answeringState(kept.client.state) !== null;
+  const asked = kept.turnStarts.current.length > 0;
+  // Once the free answers ended, no model reads the result of a waiting call, so the call reads as interrupted.
+  const resumes = kept.resumes && !asked && answeringState(kept.client.state) !== null;
   const saved = readConversation(key, undefined, resumes);
   if (!saved) {
     return false;
@@ -378,9 +390,9 @@ function useTakeBack({ key, client, visitor }: KeptChat, latest: RefObject<KeptC
 // whether the page closes or the chat leaves it right after. A record another page changed is taken back first
 // (`takeNewer`), and written with this page's question after it when it has one.
 function useSaving({ key, visitor, running: { turns, busy } }: KeptChat, latest: RefObject<KeptChat>,
-  progress: KeptProgress, takeNewer: () => void): () => void {
+  progress: KeptProgress, takeNewer: () => void): (left?: boolean) => void {
   const { answeredRef, ownsRef, conversationRef, keptForRef, leftRef } = progress;
-  const keep = useCallback(() => {
+  const keep = useCallback((left = false) => {
     takeNewer();
     if (key && leftRef.current && wentOn(key, latest.current)) {
       answeredRef.current = 'linked';
@@ -388,7 +400,8 @@ function useSaving({ key, visitor, running: { turns, busy } }: KeptChat, latest:
     if (!key || answeredRef.current === 'none' || !ownsRef.current || leftBehind(latest.current, keptForRef.current)) {
       return;
     }
-    const answering = save(key, latest.current, answeredRef.current, conversationRef.current ??= newConversationId());
+    const answering = save(key, latest.current, { answered: answeredRef.current, left,
+      conversationId: conversationRef.current ??= newConversationId() });
     if (answering) {
       keptForRef.current = answering.signInId;
     }
@@ -403,8 +416,10 @@ function useSaving({ key, visitor, running: { turns, busy } }: KeptChat, latest:
     if (!key || typeof window === 'undefined') {
       return undefined;
     }
+    // The page is going: the answer it was streaming, and the one whose request the browser cancelled as it unloaded,
+    // are kept as stopped, so the page that shows the chat next keeps the question.
     const leave = () => {
-      keep();
+      keep(true);
       const { running, visitor: told } = latest.current;
       const { length } = running.latestTurns.current;
       leftRef.current = { mark: conversationMark(key), held: length, given: length, visitor: told };

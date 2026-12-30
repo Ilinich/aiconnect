@@ -36,7 +36,7 @@ import { useAiConnect } from './AiConnectProvider.tsx';
 import type { ToolApproval } from './chatApproval.ts';
 import { allowCall, continueTurn, PAGE_LEFT, resumeWaitingCalls, sendQuestion } from './chatRun.ts';
 import { useCosignWatch } from './cosignWatch.ts';
-import { waitingCalls } from './interruptedCalls.ts';
+import { waitingCalls, withInterruptedResults } from './interruptedCalls.ts';
 import { signInEnded } from './savedConversation.ts';
 import type { AnswerFailure, ChatApproval, RunningAnswer, SendContext } from './chatRun.ts';
 import { visitorLeft } from './siteVisitor.ts';
@@ -153,13 +153,15 @@ function useChatState(system: string) {
   const restartsRef = useRef(0);
   const latestTurnsRef = useRef<ChatTurn[]>(turns);
   const turnStartsRef = useRef<number[]>([]);
+  // Whether the last answer failed with an error a browser's cancellation as the page goes gives (chatRun.ts).
+  const cancelledFailureRef = useRef(false);
   const setTurns = useCallback((change: SetStateAction<ChatTurn[]>) => {
     latestTurnsRef.current = typeof change === 'function' ? change(latestTurnsRef.current) : change;
     setShownTurns(latestTurnsRef.current);
   }, [latestTurnsRef, setShownTurns]);
   return {
     transcriptRef, restartsRef, runningRef, activeGuardRef, approvalMemoryRef, guard, setGuard, turns, setTurns, busy,
-    setBusy, failure, setFailure, latestTurnsRef, turnStartsRef,
+    setBusy, failure, setFailure, latestTurnsRef, turnStartsRef, cancelledFailureRef,
   };
 }
 
@@ -173,7 +175,7 @@ function useRunContext(options: UseAiChatOptions, chat: ChatState, left: RefObje
   const { client, moduleMessages, failureMessages } = useAiConnect();
   const { tools, guards, foreignAddresses, toolImages = true, approval } = options;
   const { transcriptRef, turnStartsRef, restartsRef, runningRef, activeGuardRef, approvalMemoryRef } = chat;
-  const { setGuard, setTurns, setFailure, setBusy, latestTurnsRef } = chat;
+  const { setGuard, setTurns, setFailure, setBusy, latestTurnsRef, cancelledFailureRef } = chat;
   return useCallback(function contextOf(connection: SendContext['connection']): SendContext {
     activeGuardRef.current ??= createChatGuard(guards, { foreignAddresses });
     setGuard(activeGuardRef.current);
@@ -192,11 +194,11 @@ function useRunContext(options: UseAiChatOptions, chat: ChatState, left: RefObje
     const conversation = conversationId();
     return { connection, toolImages, guard: activeGuardRef.current, tools, approval: chatApproval,
       transcript: transcriptRef, turns: latestTurnsRef, turnStarts: turnStartsRef, keep, restarts: restartsRef,
-      running: runningRef, setTurns, setFailure, setBusy, copy: moduleMessages,
+      running: runningRef, cancelledFailure: cancelledFailureRef, setTurns, setFailure, setBusy, copy: moduleMessages,
       failures: { client, messages: failureMessages }, ...(conversation && { conversationId: conversation }) };
   }, [client, tools, guards, foreignAddresses, toolImages, approval, moduleMessages, failureMessages, left, keep,
-    conversationId, transcriptRef, latestTurnsRef, turnStartsRef, restartsRef, runningRef, activeGuardRef,
-    approvalMemoryRef, setGuard, setTurns, setFailure, setBusy]);
+    conversationId, transcriptRef, latestTurnsRef, turnStartsRef, restartsRef, runningRef, cancelledFailureRef,
+    activeGuardRef, approvalMemoryRef, setGuard, setTurns, setFailure, setBusy]);
 }
 
 // The runs a chat starts on the connection of that moment, unless the chat left the page: a question, and the last
@@ -223,11 +225,18 @@ function useRuns(contextOf: (connection: SendContext['connection']) => SendConte
   return { send, continueLast };
 }
 
+// Says whether the tool source holds a task for `call` of the conversation `conversationId`, read before any client
+// loads (useModuleChat.ts).
+export type HeldCheck = (call: ToolCall, conversationId: string | undefined) => boolean;
+
 // Each time the page took back a conversation whose last answer's calls wait for their result, continues that turn
 // once (chatRun.ts): the run it starts asks the tool source for each result. A call that waits while an answer runs is
-// one this page runs, unless the page stopped that answer to take the conversation back (`PAGE_LEFT`).
+// one this page runs, unless the page stopped that answer to take the conversation back (`PAGE_LEFT`). When `holds`
+// finds no task for any of them, they get the interrupted result and the page asks nothing: the run would ask the
+// model about calls whose outcome stays unknown, with a request the visitor never made.
 function useResumedCalls(takenBack: number, chat: ChatState,
-  contextOf: (connection: SendContext['connection']) => SendContext, left: RefObject<boolean>) {
+  contextOf: (connection: SendContext['connection']) => SendContext,
+  { left, holds }: { left: RefObject<boolean>; holds?: HeldCheck }) {
   const { client } = useAiConnect();
   const resumedRef = useRef(0);
   const { transcriptRef, runningRef } = chat;
@@ -239,8 +248,13 @@ function useResumedCalls(takenBack: number, chat: ChatState,
       return;
     }
     resumedRef.current = takenBack;
-    void resumeWaitingCalls(contextOf(connection), waiting);
-  }, [takenBack, client, contextOf, left, transcriptRef, runningRef]);
+    const context = contextOf(connection);
+    if (holds && !waiting.some((call) => holds(call, context.conversationId))) {
+      transcriptRef.current = withInterruptedResults(transcriptRef.current);
+      return;
+    }
+    void resumeWaitingCalls(context, waiting);
+  }, [takenBack, client, contextOf, left, holds, transcriptRef, runningRef]);
 }
 
 // What takes turns back: `restart` empties the chat, and the answer it ran, stopped with `reason`, and the one that
@@ -328,22 +342,22 @@ export function useConversationEnd(visitor: SiteVisitor, end: () => void): void 
 // The chat, with its conversation kept under `key` (useKeptConversation.ts), or under none when it is null. The
 // modules give a key of their own form, and their Try again continues a turn whose tools ran before its answer failed
 // with `continueTurn`, which `useAiChat` leaves out.
-export function useChatKeptUnder(options: UseAiChatOptions, key: string | null) {
+export function useChatKeptUnder(options: UseAiChatOptions, key: string | null, holds?: HeldCheck) {
   const { system, guards, visitor } = options;
   const { client, state } = useAiConnect();
   const chat = useChatState(system);
   const { transcriptRef, turnStartsRef, runningRef, activeGuardRef, setGuard, setTurns } = chat;
-  const { turns, busy, latestTurnsRef } = chat;
+  const { turns, busy, latestTurnsRef, cancelledFailureRef } = chat;
   const stop = useCallback(() => runningRef.current?.controller.abort(), [runningRef]);
   const left = useLeftPage(useCallback(() => runningRef.current?.controller.abort(PAGE_LEFT), [runningRef]));
   const { restart, dropFailedTurn } = useTakeBacks(chat, system);
   const { restored, takenBack, forget, forgetEnded, keep, conversationId } = useKeptConversation({ key, client, system,
     guards, foreignAddresses: options.foreignAddresses, visitor, transcript: transcriptRef, turnStarts: turnStartsRef,
     resumes: options.tools?.resume !== undefined, activeGuard: activeGuardRef, setGuard, setTurns, restart,
-    running: { turns, busy, latestTurns: latestTurnsRef, answer: runningRef } });
+    running: { turns, busy, latestTurns: latestTurnsRef, answer: runningRef, cancelledFailure: cancelledFailureRef } });
   const contextOf = useRunContext(options, chat, left, { keep, conversationId });
   const { send, continueLast } = useRuns(contextOf, left);
-  useResumedCalls(takenBack, chat, contextOf, left);
+  useResumedCalls(takenBack, chat, contextOf, { left, holds });
   useCosignWatch(turns, setTurns, options.approval);
   // New chat: the conversation starts again, on this page and for the next one.
   const reset = useCallback(() => {
